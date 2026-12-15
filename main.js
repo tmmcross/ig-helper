@@ -11,7 +11,7 @@
 // @name:pt-BR         Assistente do IG
 // @name:ro            IG Helper
 // @name:ru            Помощник IG
-// @name:th            IG小助手
+// @name:th            ตัวช่วย IG
 // @name:tr            IG Yardımcısı
 // @name:vi            Trợ lý IG
 // @name:zh-CN         IG小助手
@@ -2583,7 +2583,7 @@
                 markContainerPositioned($childElement);
 
                 // Add the mark that download is ready
-                var username = $self.find(':is(div[role="presentation"] header, header[data-interactable], article div.xbmvrgn + div[class]:not([style]), div:has(+ hr)) a[href] div>span[dir="auto"]').filter(function () {
+                var username = $self.find(':is(div[role="presentation"] header, article div.xbmvrgn + div[class]:not([style]), div:has(+ hr)) a[href] div>span[dir="auto"]').filter(function () {
                     return $(this)?.text()?.length > 0;
                 }).first().text();
 
