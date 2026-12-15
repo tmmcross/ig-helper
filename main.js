@@ -1,7 +1,23 @@
 // ==UserScript==
 // @name               IG Helper+
+// @name:ar            أداة IG
+// @name:de            IG-Helfer
+// @name:es            Ayudante de IG
+// @name:fr            Assistant IG
+// @name:id            Asisten IG
+// @name:it            Assistente IG
+// @name:ja            IG助手
+// @name:ko            IG조수
+// @name:pt-BR         Assistente do IG
+// @name:ro            IG Helper
+// @name:ru            Помощник IG
+// @name:th            IG小助手
+// @name:tr            IG Yardımcısı
+// @name:vi            Trợ lý IG
+// @name:zh-CN         IG小助手
+// @name:zh-TW         IG小精靈
 // @namespace          https://github.com/tmmcross/ig-helper/
-// @version            5.4.5.8
+// @version            5.4.8.1
 // @description        Download photos and videos from Instagram posts in one click, including Stories, Reels, and profile pictures.
 // @description:ar     نزّل صورًا ومقاطع فيديو من منشورات Instagram بنقرة واحدة، بما في ذلك القصص وReels وصور الملف الشخصي.
 // @description:de     Lade Fotos und Videos aus Instagram-Beiträgen mit einem Klick herunter, einschließlich Stories, Reels und Profilbildern.
@@ -226,6 +242,7 @@
         GL_storyDebounce: null,
         GL_routeTimer: null,
         GL_routeWatchdog: null,
+        GL_waitingForVisible: false,
         GL_dialogTimer: null,
         GL_profileTimer: null,
         GL_reelsTimer: null,
@@ -261,6 +278,16 @@
      */
     const postContexts = new WeakMap();
 
+    /**
+     * observedSlides
+     * @description Elements currently registered on the shared resource observer.
+     *              Instagram can unmount a post while it is off-screen; the observer
+     *              then never fires a callback for it (its intersection state does
+     *              not change), so it would stay observed, and retained, until the
+     *              next route change. pruneDetachedSlides() releases those elements.
+     */
+    const observedSlides = new Set();
+
     // Work queued by the page observer, flushed once per tick.
     const pageQueue = {
         posts: false,
@@ -282,6 +309,7 @@
 
         getTranslationText(state.lang).then((res) => {
             state.locale[state.lang] = res;
+            translationCache = null;
             repaintingTranslations();
             registerMenuCommand();
             checkingScriptUpdate(300);
@@ -318,6 +346,30 @@
     function scheduleRouteCheck(delay = 0, attempt = 0) {
         clearTimeout(state.GL_routeTimer);
         state.GL_routeTimer = setTimeout(() => handleRouteChange(attempt), delay);
+    }
+
+    /**
+     * scheduleRouteCheckWhenVisible
+     * @description Run a fresh route check the next time the tab becomes visible,
+     *              instead of polling while it is hidden (e.g. a tab restored in the
+     *              background at browser startup, where Instagram may keep its splash
+     *              screen up for a long time). Registers at most one listener.
+     *
+     * @return {void}
+     */
+    function scheduleRouteCheckWhenVisible() {
+        if (state.GL_waitingForVisible) return;
+        state.GL_waitingForVisible = true;
+
+        const onVisible = () => {
+            if (document.hidden) return;
+
+            document.removeEventListener('visibilitychange', onVisible);
+            state.GL_waitingForVisible = false;
+            scheduleRouteCheck();
+        };
+
+        document.addEventListener('visibilitychange', onVisible);
     }
 
     /**
@@ -376,10 +428,26 @@
      * @return {void}
      */
     function handleRouteChange(attempt) {
+        // The image viewer belongs to the page it was opened on: close it as soon as
+        // the pathname changes (back/forward, SPA navigation), just like the injected
+        // buttons. Query-only changes (e.g. ?img_index= on a carousel) keep it open.
+        // Done before any early return below, so excluded routes are covered too.
+        if (imageViewerPathname && imageViewerPathname !== location.pathname) {
+            removeImageViewer();
+        }
+
         // page still loading: check again shortly
+        // Bounded like the retry at the end of this function; a hidden tab (or one
+        // that ran out of retries) waits for the tab to become visible instead.
         if ($('div#splash-screen').length > 0 && !$('div#splash-screen').is(':hidden')) {
             state.pageLoaded = false;
-            scheduleRouteCheck(checkInterval, attempt + 1);
+
+            if (!document.hidden && attempt < ROUTE_MAX_RETRIES) {
+                scheduleRouteCheck(checkInterval, attempt + 1);
+            }
+            else {
+                scheduleRouteCheckWhenVisible();
+            }
             return;
         }
 
@@ -645,6 +713,37 @@
     function cleanupPostObservers() {
         state.resourceObserver?.disconnect();
         state.resourceObserver = null;
+        observedSlides.clear();
+    }
+
+    /**
+     * observeSlide
+     * @description Register an element on the shared resource observer, once.
+     *
+     * @param  {HTMLElement}  element
+     * @return {void}
+     */
+    function observeSlide(element) {
+        if (observedSlides.has(element)) return;
+
+        observedSlides.add(element);
+        getResourceObserver().observe(element);
+    }
+
+    /**
+     * pruneDetachedSlides
+     * @description Stop observing elements that Instagram removed from the DOM
+     *              without the shared resource observer noticing it (see observedSlides).
+     *
+     * @return {void}
+     */
+    function pruneDetachedSlides() {
+        for (const element of observedSlides) {
+            if (!element.isConnected) {
+                state.resourceObserver?.unobserve(element);
+                observedSlides.delete(element);
+            }
+        }
     }
 
     /**
@@ -660,6 +759,7 @@
             // Instagram removed this slide from the DOM: stop observing it
             if (!entry.target.isConnected) {
                 state.resourceObserver?.unobserve(entry.target);
+                observedSlides.delete(entry.target);
                 return;
             }
 
@@ -743,7 +843,6 @@
         if (!context) return;
 
         const { $mainElement, $childElement } = context;
-        const observer = getResourceObserver();
 
         let $triggeredTarget = null;
         // first onload
@@ -754,7 +853,7 @@
             // Carousel layout: observe all slide items directly
             $slides.each(function () {
                 if ($(this).find('video').length > 0 || $(this).find('img').length > 0) {
-                    observer.observe(this);
+                    observeSlide(this);
                 }
             });
         } else {
@@ -788,7 +887,7 @@
                     }
 
                     $triggeredTarget = $targetNode;
-                    observer.observe(this);
+                    observeSlide(this);
                 }
             });
         }
@@ -819,6 +918,9 @@
      */
     function runPageTick() {
         state.GL_pageTick = null;
+
+        // New content usually means Instagram unmounted older posts: release them.
+        pruneDetachedSlides();
 
         if (pageQueue.posts) {
             pageQueue.posts = false;
@@ -2481,7 +2583,7 @@
                 markContainerPositioned($childElement);
 
                 // Add the mark that download is ready
-                var username = $self.find(':is(header[data-interactable], article div.xbmvrgn + div[class]:not([style]), div:has(+ hr)) a[href] div>span[dir="auto"]').filter(function () {
+                var username = $self.find(':is(div[role="presentation"] header, header[data-interactable], article div.xbmvrgn + div[class]:not([style]), div:has(+ hr)) a[href] div>span[dir="auto"]').filter(function () {
                     return $(this)?.text()?.length > 0;
                 }).first().text();
 
@@ -3065,7 +3167,7 @@
                 }
                 // Video
                 else {
-                    $target.append(`<a media-id="${resource.pk}" datetime="${resource.taken_at}" data-blob="true" data-needed="direct" data-path="${resourceShortcode}" data-name="video" data-type="mp4" data-username="${resource.owner.username}" data-globalIndex="${idx}" href="javascript:;" data-href="${resource.video_versions[0].url}"><img width="100" src="${resource.image_versions2.candidates[0].url}" /><br/>- <span data-ih-locale="VID">${_i18n("VID")}</span> ${idx} -</a>`);
+                    $target.append(`<a media-id="${resource.pk}" datetime="${resource.taken_at}" data-blob="true" data-needed="direct" data-path="${resourceShortcode}" data-name="video" data-type="mp4" data-username="${resource.owner.username}" data-globalIndex="${idx}" href="javascript:;" data-href="${resource.video_versions[0].url}"><img width="100" src="${resource.image_versions2?.candidates?.[0]?.url || ''}" /><br/>- <span data-ih-locale="VID">${_i18n("VID")}</span> ${idx} -</a>`);
                 }
             }
 
@@ -6946,16 +7048,15 @@
         return new Promise((resolve, reject) => {
             if (!postPath) reject("NOPATH");
             const api = buildGraphQLData(
-                '39422285384081769',
+                '30469030499366397',
                 {
                     "shortcode": postPath,
-                    "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": true,
-                    "__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": false,
-                    "__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider": true
+                    "__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider": true
                 },
-                'PolarisPostRootQuery',
-                'comet.igweb.PolarisFeedRoute',
-                'xdt_api__v1__media__shortcode__web_info'
+                'PolarisPostActionLoadPostQueryShortcodeQuery',
+                'comet.igweb.PolarisProfilePostsTabRoute',
+                null,
+                true
             );
 
             GM_xmlhttpRequest({
@@ -6984,10 +7085,11 @@
     }
 
 
-    function buildGraphQLData(docId, variables, friendlyName, crn, rootName) {
+    function buildGraphQLData(docId, variables, friendlyName, crn, rootName, isAPI = false) {
         const siteData = getSiteData();
         const hasteData = getHasteBitMapParams();
-        logger('buildGraphQLData', { docId, variables, friendlyName, crn, rootName, siteData, hasteData });
+
+        logger('buildGraphQLData', { docId, variables, friendlyName, crn, rootName, siteData, hasteData, nonce: getEntryNonce() });
 
         let body = {
             av: getCookie('ds_user_id') || '0',
@@ -7031,7 +7133,8 @@
             'X-Fb-Friendly-Name': friendlyName,
             'X-Fb-Lsd': getLSD(),
             'X-Bloks-Version-ID': getBloks(),
-            'X-Asbd-ID': '359341'
+            'X-Asbd-ID': '359341',
+            'X-Fb-Entry-Nonce': getEntryNonce()
         };
 
         if (rootName) {
@@ -7045,7 +7148,7 @@
         }
 
         return {
-            url: new URL('/graphql/query', window.location.origin).href,
+            url: new URL(isAPI ? '/api/graphql' : '/graphql/query', window.location.origin).href,
             body: formData,
             headers
         };
@@ -7404,6 +7507,27 @@
 
         const siteData = result ? findConfig(JSON.parse(result), "SiteData") : null;
         return siteData;
+    }
+
+    /**
+     * getEntryNonce
+     * @description Get Instagram Entry Nonce.
+     *
+     * @return {?string}
+     */
+    function getEntryNonce() {
+        let result = null;
+        $('script[type="application/json"][id="envjson"]').each(function () {
+            const regexp = /"sjsNonce":"([0-9a-z_-]+)"/i;
+            const $this = $(this);
+            const text = $this.text();
+            const matcher = text.match(regexp);
+            if (matcher != null && result == null) {
+                result = matcher[1];
+            }
+        })
+
+        return result;;
     }
 
     /**
@@ -9664,6 +9788,8 @@
         $body.off('.igHelperPost');
         state.bodyEventsRegistered = false;
 
+        removeImageViewer();
+
         $('.button_wrapper').remove();
         $('.IG_DWPROFILE, .IG_DWPROFILE, .IG_DWSTORY, .IG_DWSTORY_ALL, .IG_DWSTORY_THUMBNAIL, .IG_DWSTORY_TAGGED_PROFILES, .IG_DWSTORY_POSITION, .IG_DWNEWTAB, .IG_DWHISTORY, .IG_DWHISTORY_ALL, .IG_DWHINEWTAB, .IG_DWHISTORY_THUMBNAIL, .IG_DWHISTORY_POSITION, .IG_REELS, .IG_REELS_NEWTAB, .IG_REELS_THUMBNAIL').remove();
         restoreMarkedContainers();
@@ -9711,16 +9837,21 @@
      */
     function logger(...messages) {
         var dd = new Date();
+        // Sanitize once and reuse it for console.log() too: the browser console keeps
+        // its arguments alive even with DevTools closed, so raw jQuery/DOM arguments
+        // would retain detached Instagram trees (e.g. feed posts that were unmounted).
+        const content = messages.map(sanitizeForLog);
+
         state.GL_logger.push({
             time: dd.getTime(),
-            content: messages.map(sanitizeForLog)
+            content
         });
 
         if (state.GL_logger.length > 200) {
             state.GL_logger.splice(0, state.GL_logger.length - 200);
         }
 
-        console.log(`[${dd.toISOString()}]`, ...messages);
+        console.log(`[${dd.toISOString()}]`, ...content);
     }
 
     /**
@@ -10940,9 +11071,13 @@
     }
 
     var detectMovingViewerTimer = null;
+    // Pathname the image viewer was opened on (null while it is closed); used by
+    // handleRouteChange() to close the viewer when the user navigates away.
+    var imageViewerPathname = null;
 
     function openImageViewer(imageUrl) {
         removeImageViewer();
+    	imageViewerPathname = location.pathname;
 
         $body.append(
             `<div id="imageViewer">
@@ -11140,6 +11275,8 @@
 
     function removeImageViewer() {
         clearInterval(detectMovingViewerTimer);
+        detectMovingViewerTimer = null;
+        imageViewerPathname = null;
         $('#imageViewer').remove();
         $(document).off('mousemove.igHelper');
     }
@@ -11335,12 +11472,24 @@
     }
 
     /**
+     * translationCache
+     * @description Result of translateText(). Rebuilding it sorts and joins every
+     *              translation, and _i18n() is called several times per post, so it
+     *              is built once and reset (set to null) whenever state.locale changes.
+     */
+    let translationCache = null;
+
+    /**
      * translateText
      * @description i18n translation text.
      *
      * @return {void}
      */
     function translateText() {
+        if (translationCache) {
+            return translationCache;
+        }
+
         var eLocale = {
             "en-US": {
                 "NOTICE_UPDATE_TITLE": "Wololo! New version released.",
@@ -11488,6 +11637,7 @@
             });
         }
 
+        translationCache = result;
         return result;
     }
 
@@ -12050,6 +12200,7 @@
             else {
                 getTranslationText(state.lang).then((res) => {
                     state.locale[state.lang] = res;
+                    translationCache = null;
                     repaintingTranslations();
                     registerMenuCommand();
                 }).catch((err) => {

@@ -5,6 +5,7 @@ import { getImageFromCache, mediaIdFromURL } from "./image_cache";
 import { idToShortcode, shortcodeToId, registerPostClickHandlers } from "../functions/post";
 import { cleanupPostObservers, stopAllObservers, scheduleRouteCheck } from "../timer";
 import { writeBlobToDownloadDirectory } from "./download_destination";
+import { removeImageViewer } from "./image_viewer";
 /*! ESLINT IMPORT END !*/
 
 /**
@@ -196,6 +197,27 @@ export function getSiteData() {
 
     const siteData = result ? findConfig(JSON.parse(result), "SiteData") : null;
     return siteData;
+}
+
+/**
+ * getEntryNonce
+ * @description Get Instagram Entry Nonce.
+ *
+ * @return {?string}
+ */
+export function getEntryNonce() {
+    let result = null;
+    $('script[type="application/json"][id="envjson"]').each(function () {
+        const regexp = /"sjsNonce":"([0-9a-z_-]+)"/i;
+        const $this = $(this);
+        const text = $this.text();
+        const matcher = text.match(regexp);
+        if (matcher != null && result == null) {
+            result = matcher[1];
+        }
+    })
+
+    return result;;
 }
 
 /**
@@ -2456,6 +2478,8 @@ export function reloadScript() {
     $body.off('.igHelperPost');
     state.bodyEventsRegistered = false;
 
+    removeImageViewer();
+
     $('.button_wrapper').remove();
     $('.IG_DWPROFILE, .IG_DWPROFILE, .IG_DWSTORY, .IG_DWSTORY_ALL, .IG_DWSTORY_THUMBNAIL, .IG_DWSTORY_TAGGED_PROFILES, .IG_DWSTORY_POSITION, .IG_DWNEWTAB, .IG_DWHISTORY, .IG_DWHISTORY_ALL, .IG_DWHINEWTAB, .IG_DWHISTORY_THUMBNAIL, .IG_DWHISTORY_POSITION, .IG_REELS, .IG_REELS_NEWTAB, .IG_REELS_THUMBNAIL').remove();
     restoreMarkedContainers();
@@ -2503,16 +2527,21 @@ function sanitizeForLog(item) {
  */
 export function logger(...messages) {
     var dd = new Date();
+    // Sanitize once and reuse it for console.log() too: the browser console keeps
+    // its arguments alive even with DevTools closed, so raw jQuery/DOM arguments
+    // would retain detached Instagram trees (e.g. feed posts that were unmounted).
+    const content = messages.map(sanitizeForLog);
+
     state.GL_logger.push({
         time: dd.getTime(),
-        content: messages.map(sanitizeForLog)
+        content
     });
 
     if (state.GL_logger.length > 200) {
         state.GL_logger.splice(0, state.GL_logger.length - 200);
     }
 
-    console.log(`[${dd.toISOString()}]`, ...messages);
+    console.log(`[${dd.toISOString()}]`, ...content);
 }
 
 /**
